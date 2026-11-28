@@ -573,3 +573,190 @@ class AuditLogTestCase(TestCase):
             review_omitted.full_clean()
         self.assertIn('prev_hash', cm.exception.message_dict)
         self.assertIn('entry_hash', cm.exception.message_dict)
+
+
+
+import io
+from django.core.management import call_command
+from django.core.management.base import CommandError
+
+
+class VerifyChainCommandTests(TestCase):
+    """
+    Test suite for the verify_chain management command (Task 24).
+    Validates hash-chain integrity verification, detection of tampered content,
+    deleted middle entries, and re-hash cover-up attempts.
+    """
+
+    def setUp(self):
+        self.admin_user = User.objects.create_user(
+            username='verifier_admin',
+            password='testpass123',
+        )
+        self.incident = Incident.objects.create(
+            category='Safety',
+            description='Blocked stairwell',
+            location_text='Tower 1, Stairwell C',
+            status='Pending',
+            reported_by=self.admin_user,
+        )
+
+    def test_verify_chain_empty_table(self):
+        """Empty table: output contains 'all clear' and '0 records'."""
+        self.assertEqual(AdminReview.objects.count(), 0)
+        out = io.StringIO()
+        call_command('verify_chain', stdout=out)
+        output = out.getvalue()
+        self.assertIn('all clear', output)
+        self.assertIn('0 records', output)
+
+    def test_verify_chain_three_valid_entries(self):
+        """Create 3 entries with append_review(). Run verify_chain: output contains 'all clear' and '3 records'."""
+        append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='First check',
+        )
+        append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='request_more_info',
+            reason_given='Second check',
+        )
+        append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Third check',
+        )
+
+        out = io.StringIO()
+        call_command('verify_chain', stdout=out)
+        output = out.getvalue()
+        self.assertIn('all clear', output)
+        self.assertIn('3 records', output)
+
+    def test_verify_chain_tampered_middle_entry_content(self):
+        """
+        Tamper with the middle entry's content using
+        AdminReview.objects.filter(pk=...).update(reason_given="changed").
+        Assert CommandError is raised with a message containing that record's id and 'altered'.
+        """
+        r1 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Entry 1',
+        )
+        r2 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='request_more_info',
+            reason_given='Entry 2 original',
+        )
+        r3 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Entry 3',
+        )
+
+        # Tamper directly using QuerySet.update to bypass model save() restrictions
+        AdminReview.objects.filter(pk=r2.pk).update(reason_given="changed")
+
+        out = io.StringIO()
+        with self.assertRaises(CommandError) as cm:
+            call_command('verify_chain', stdout=out)
+
+        error_message = str(cm.exception)
+        self.assertIn(f"record #{r2.pk}", error_message)
+        self.assertIn("altered", error_message)
+        self.assertIn("content does not match its hash", error_message)
+
+    def test_verify_chain_deleted_middle_entry(self):
+        """
+        Delete the middle entry using AdminReview.objects.filter(pk=...).delete().
+        Assert CommandError names the record that came after it (r3).
+        """
+        r1 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Entry 1',
+        )
+        r2 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='request_more_info',
+            reason_given='Entry 2 to delete',
+        )
+        r3 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Entry 3',
+        )
+
+        # Delete middle entry using QuerySet.delete() to bypass model delete() restriction
+        AdminReview.objects.filter(pk=r2.pk).delete()
+
+        out = io.StringIO()
+        with self.assertRaises(CommandError) as cm:
+            call_command('verify_chain', stdout=out)
+
+        error_message = str(cm.exception)
+        self.assertIn(f"record #{r3.pk}", error_message)
+        self.assertIn("altered", error_message)
+        self.assertIn("chain link broken", error_message)
+
+    def test_verify_chain_rehash_coverup(self):
+        """
+        Re-hash cover-up: tamper with the middle entry's content AND overwrite its
+        entry_hash with a correctly recomputed value using compute_entry_hash, via .update().
+        Assert the command still fails, at the NEXT record (link broken).
+        """
+        r1 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Entry 1',
+        )
+        r2 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='request_more_info',
+            reason_given='Entry 2 original',
+        )
+        r3 = append_review(
+            incident=self.incident,
+            admin=self.admin_user,
+            action_taken='approve',
+            reason_given='Entry 3',
+        )
+
+        # Attacker alters content of r2 AND updates entry_hash to match the altered content
+        tampered_reason = "Altered reason to cover up findings"
+        fake_hash = compute_entry_hash(
+            prev_hash=r2.prev_hash,
+            incident_id=r2.incident_id,
+            admin_id=r2.admin_id,
+            action_taken=r2.action_taken,
+            reason_given=tampered_reason,
+            reviewed_at=r2.reviewed_at,
+        )
+        AdminReview.objects.filter(pk=r2.pk).update(
+            reason_given=tampered_reason,
+            entry_hash=fake_hash,
+        )
+
+        out = io.StringIO()
+        with self.assertRaises(CommandError) as cm:
+            call_command('verify_chain', stdout=out)
+
+        error_message = str(cm.exception)
+        # Because r2's hash changed, r3's prev_hash (which recorded the old r2 entry_hash)
+        # no longer matches r2's new entry_hash. Thus r3 fails the link check!
+        self.assertIn(f"record #{r3.pk}", error_message)
+        self.assertIn("altered", error_message)
+        self.assertIn("chain link broken", error_message)
