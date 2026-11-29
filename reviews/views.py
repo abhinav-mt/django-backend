@@ -41,21 +41,19 @@ class AdminReviewCreateView(APIView):
                         status=status.HTTP_409_CONFLICT,
                     )
 
+                if incident.status == 'Pending Rejection' and action in ('approve', 'request_more_info'):
+                    return Response(
+                        {"detail": "A pending rejection can only be finished by a second admin rejecting it."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
                 if action == 'approve':
                     incident.status = 'Resolved'
                     update_fields = ['status']
-                    if incident.first_rejected_by is not None or incident.rejection_reason is not None:
-                        incident.first_rejected_by = None
-                        incident.rejection_reason = None
-                        update_fields.extend(['first_rejected_by', 'rejection_reason'])
 
                 elif action == 'request_more_info':
                     incident.status = 'Under Review'
                     update_fields = ['status']
-                    if incident.first_rejected_by is not None or incident.rejection_reason is not None:
-                        incident.first_rejected_by = None
-                        incident.rejection_reason = None
-                        update_fields.extend(['first_rejected_by', 'rejection_reason'])
 
                 elif action == 'reject':
                     if incident.status in ('Pending', 'Under Review'):
