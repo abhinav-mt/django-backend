@@ -1019,12 +1019,13 @@ class AdminReviewEndpointIntegrationTestCase(TestCase):
             self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
             self.assertEqual(res.data['detail'], 'This report is already finalized.')
 
-    def test_approve_after_first_rejection_clears_fields_and_sets_resolved(self):
-        """Approve after a first rejection clears first_rejected_by and rejection_reason and sets 'Resolved'."""
+    def test_approve_on_pending_rejection_returns_409_and_leaves_unchanged(self):
+        """Approve on a Pending Rejection incident returns 409 and leaves status, first_rejected_by, and AdminReview count unchanged."""
         self.incident.status = 'Pending Rejection'
         self.incident.first_rejected_by = self.admin_a
         self.incident.rejection_reason = 'Initially questioned'
         self.incident.save()
+        initial_reviews = AdminReview.objects.count()
 
         self.client.force_authenticate(user=self.admin_b)
         res = self.client.post(
@@ -1032,21 +1033,25 @@ class AdminReviewEndpointIntegrationTestCase(TestCase):
             {'action': 'approve', 'reason': 'Verified valid on second inspection'},
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertEqual(res.data['status'], 'Resolved')
-        self.assertEqual(res.data['rejection_count'], 0)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            res.data['detail'],
+            'A pending rejection can only be finished by a second admin rejecting it.',
+        )
 
         self.incident.refresh_from_db()
-        self.assertEqual(self.incident.status, 'Resolved')
-        self.assertIsNone(self.incident.first_rejected_by)
-        self.assertIsNone(self.incident.rejection_reason)
+        self.assertEqual(self.incident.status, 'Pending Rejection')
+        self.assertEqual(self.incident.first_rejected_by, self.admin_a)
+        self.assertEqual(self.incident.rejection_reason, 'Initially questioned')
+        self.assertEqual(AdminReview.objects.count(), initial_reviews)
 
-    def test_request_more_info_after_first_rejection_clears_fields_and_sets_under_review(self):
-        """request_more_info after a first rejection clears first_rejected_by and rejection_reason and sets 'Under Review'."""
+    def test_request_more_info_on_pending_rejection_returns_409_and_leaves_unchanged(self):
+        """request_more_info on a Pending Rejection incident returns 409 and leaves status, first_rejected_by, and AdminReview count unchanged."""
         self.incident.status = 'Pending Rejection'
         self.incident.first_rejected_by = self.admin_a
         self.incident.rejection_reason = 'Initially questioned'
         self.incident.save()
+        initial_reviews = AdminReview.objects.count()
 
         self.client.force_authenticate(user=self.admin_b)
         res = self.client.post(
@@ -1054,14 +1059,70 @@ class AdminReviewEndpointIntegrationTestCase(TestCase):
             {'action': 'request_more_info', 'reason': 'Need more evidence before deciding'},
             format='json',
         )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertEqual(res.data['status'], 'Under Review')
-        self.assertEqual(res.data['rejection_count'], 0)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            res.data['detail'],
+            'A pending rejection can only be finished by a second admin rejecting it.',
+        )
 
         self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Pending Rejection')
+        self.assertEqual(self.incident.first_rejected_by, self.admin_a)
+        self.assertEqual(self.incident.rejection_reason, 'Initially questioned')
+        self.assertEqual(AdminReview.objects.count(), initial_reviews)
+
+    def test_approve_and_request_more_info_work_from_pending_and_under_review(self):
+        """approve and request_more_info still work from Pending and Under Review."""
+        self.client.force_authenticate(user=self.admin_a)
+
+        # 1. Pending -> request_more_info -> Under Review
+        res1 = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'request_more_info', 'reason': 'Need photo'},
+            format='json',
+        )
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        self.assertEqual(res1.data['status'], 'Under Review')
+        self.incident.refresh_from_db()
         self.assertEqual(self.incident.status, 'Under Review')
-        self.assertIsNone(self.incident.first_rejected_by)
-        self.assertIsNone(self.incident.rejection_reason)
+
+        # 2. Under Review -> request_more_info -> Under Review
+        res2 = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'request_more_info', 'reason': 'Still need clearer photo'},
+            format='json',
+        )
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.data['status'], 'Under Review')
+
+        # 3. Under Review -> approve -> Resolved
+        res3 = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'approve', 'reason': 'Photo received and verified'},
+            format='json',
+        )
+        self.assertEqual(res3.status_code, status.HTTP_200_OK)
+        self.assertEqual(res3.data['status'], 'Resolved')
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Resolved')
+
+        # 4. Pending -> approve -> Resolved
+        inc_pending = Incident.objects.create(
+            category='Maintenance',
+            description='Broken door lock',
+            location_text='Block C',
+            status='Pending',
+            reported_by=self.student,
+        )
+        res4 = self.client.post(
+            self._review_url(inc_pending.id),
+            {'action': 'approve', 'reason': 'Lock replaced'},
+            format='json',
+        )
+        self.assertEqual(res4.status_code, status.HTTP_200_OK)
+        self.assertEqual(res4.data['status'], 'Resolved')
+        inc_pending.refresh_from_db()
+        self.assertEqual(inc_pending.status, 'Resolved')
 
     def test_unknown_incident_id_returns_404(self):
         """Unknown incident id -> 404."""
