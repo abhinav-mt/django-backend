@@ -760,3 +760,363 @@ class VerifyChainCommandTests(TestCase):
         self.assertIn(f"record #{r3.pk}", error_message)
         self.assertIn("altered", error_message)
         self.assertIn("chain link broken", error_message)
+
+
+
+import unittest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from rest_framework import status
+from rest_framework.test import APIClient
+
+
+class AdminReviewEndpointIntegrationTestCase(TestCase):
+    """
+    Integration test suite for the Admin Review endpoint:
+    POST /api/reviews/incidents/<pk>/review/
+    Validates RBAC (IsAdmin), validation rules, dual-admin rejection logic,
+    clearing of rejection fields on approve/request_more_info, select_for_update locking,
+    and audit log integrity.
+    """
+
+    def setUp(self):
+        self.client = APIClient()
+        self.admin_a = User.objects.create_user(
+            username='admin_alpha',
+            password='securepassword123',
+            role='admin',
+        )
+        self.admin_b = User.objects.create_user(
+            username='admin_bravo',
+            password='securepassword123',
+            role='admin',
+        )
+        self.student = User.objects.create_user(
+            username='student_user',
+            password='securepassword123',
+            role='student',
+        )
+        self.incident = Incident.objects.create(
+            category='Safety Hazard',
+            description='Exposed electrical wiring near lab entry',
+            location_text='Science Block, 1st Floor',
+            status='Pending',
+            reported_by=self.student,
+            is_anonymous=False,
+        )
+
+    def _review_url(self, incident_id):
+        return f'/api/reviews/incidents/{incident_id}/review/'
+
+    def test_unauthenticated_and_student_requests_denied(self):
+        """Student and unauthenticated requests get 403/401; no AdminReview row is created."""
+        initial_reviews = AdminReview.objects.count()
+        url = self._review_url(self.incident.id)
+
+        # 1. Unauthenticated request
+        res_anon = self.client.post(url, {'action': 'approve'}, format='json')
+        self.assertIn(res_anon.status_code, [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN])
+        self.assertEqual(AdminReview.objects.count(), initial_reviews)
+
+        # 2. Student authenticated request
+        self.client.force_authenticate(user=self.student)
+        res_student = self.client.post(url, {'action': 'approve'}, format='json')
+        self.assertEqual(res_student.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(AdminReview.objects.count(), initial_reviews)
+
+        # Incident status must remain untouched
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Pending')
+
+    def test_approve_sets_resolved_and_writes_audit_row(self):
+        """approve sets 'Resolved' and writes one audit row with action 'approve'."""
+        self.client.force_authenticate(user=self.admin_a)
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'approve', 'reason': 'Electrician dispatched and fixed'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['incident_id'], self.incident.id)
+        self.assertEqual(res.data['status'], 'Resolved')
+        self.assertEqual(res.data['rejection_count'], 0)
+        self.assertNotIn('reported_by', res.data)
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Resolved')
+
+        # Check audit entry
+        review = AdminReview.objects.filter(incident=self.incident).first()
+        self.assertIsNotNone(review)
+        self.assertEqual(review.action_taken, 'approve')
+        self.assertEqual(review.admin, self.admin_a)
+        self.assertEqual(review.reason_given, 'Electrician dispatched and fixed')
+
+    def test_request_more_info_sets_under_review(self):
+        """request_more_info sets 'Under Review'."""
+        self.client.force_authenticate(user=self.admin_a)
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'request_more_info', 'reason': 'Please send clear photo'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['status'], 'Under Review')
+        self.assertEqual(res.data['rejection_count'], 0)
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Under Review')
+
+        review = AdminReview.objects.filter(incident=self.incident).first()
+        self.assertIsNotNone(review)
+        self.assertEqual(review.action_taken, 'request_more_info')
+
+    def test_reject_without_reason_returns_400_and_changes_nothing(self):
+        """reject without a reason returns 400 and changes nothing."""
+        self.client.force_authenticate(user=self.admin_a)
+        initial_reviews = AdminReview.objects.count()
+
+        # Omitted reason
+        res1 = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject'},
+            format='json',
+        )
+        self.assertEqual(res1.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Blank string reason
+        res2 = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject', 'reason': '   '},
+            format='json',
+        )
+        self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Incident and audit row count remain unchanged
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Pending')
+        self.assertIsNone(self.incident.first_rejected_by)
+        self.assertEqual(AdminReview.objects.count(), initial_reviews)
+
+    def test_first_reject_sets_pending_rejection(self):
+        """First reject (admin A) -> 'Pending Rejection', first_rejected_by == A, rejection_count 1."""
+        self.client.force_authenticate(user=self.admin_a)
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject', 'reason': 'Not on campus grounds'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['status'], 'Pending Rejection')
+        self.assertEqual(res.data['rejection_count'], 1)
+        self.assertIn('1 of 2', res.data['message'])
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Pending Rejection')
+        self.assertEqual(self.incident.first_rejected_by, self.admin_a)
+        self.assertIsNone(self.incident.second_rejected_by)
+        self.assertEqual(self.incident.rejection_reason, 'Not on campus grounds')
+
+    def test_second_reject_by_same_admin_returns_409(self):
+        """Second reject by the SAME admin A -> 409 and the incident is unchanged."""
+        # First rejection by Admin A
+        self.client.force_authenticate(user=self.admin_a)
+        self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject', 'reason': 'First rejection'},
+            format='json',
+        )
+        initial_reviews = AdminReview.objects.count()
+
+        # Second rejection attempt by SAME Admin A
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject', 'reason': 'Trying to confirm my own rejection'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(res.data['detail'], 'A different admin must give the second rejection.')
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Pending Rejection')
+        self.assertEqual(self.incident.first_rejected_by, self.admin_a)
+        self.assertIsNone(self.incident.second_rejected_by)
+        self.assertEqual(self.incident.rejection_reason, 'First rejection')
+        self.assertEqual(AdminReview.objects.count(), initial_reviews)
+
+    def test_second_reject_by_different_admin_sets_rejected(self):
+        """Second reject by admin B -> 'Rejected', second_rejected_by == B, rejection_count 2."""
+        # First rejection by Admin A
+        self.client.force_authenticate(user=self.admin_a)
+        self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject', 'reason': 'First rejection by Admin A'},
+            format='json',
+        )
+
+        # Second rejection by Admin B
+        self.client.force_authenticate(user=self.admin_b)
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'reject', 'reason': 'Second rejection concurring with Admin A'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['status'], 'Rejected')
+        self.assertEqual(res.data['rejection_count'], 2)
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Rejected')
+        self.assertEqual(self.incident.first_rejected_by, self.admin_a)
+        self.assertEqual(self.incident.second_rejected_by, self.admin_b)
+        # Keeps first admin's reason in incident model
+        self.assertEqual(self.incident.rejection_reason, 'First rejection by Admin A')
+
+        # Verify both audit rows were written in order
+        reviews = list(AdminReview.objects.filter(incident=self.incident).order_by('id'))
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[0].admin, self.admin_a)
+        self.assertEqual(reviews[1].admin, self.admin_b)
+        self.assertEqual(reviews[1].reason_given, 'Second rejection concurring with Admin A')
+
+    def test_any_action_on_finalized_incident_returns_409(self):
+        """Any action on a 'Resolved' or 'Rejected' incident -> 409."""
+        self.client.force_authenticate(user=self.admin_a)
+
+        # 1. Resolved incident
+        inc_resolved = Incident.objects.create(
+            category='Safety',
+            description='Already resolved',
+            location_text='Building B',
+            status='Resolved',
+            reported_by=self.student,
+        )
+        for act in ['approve', 'request_more_info', 'reject']:
+            res = self.client.post(
+                self._review_url(inc_resolved.id),
+                {'action': act, 'reason': 'Action on resolved report'},
+                format='json',
+            )
+            self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(res.data['detail'], 'This report is already finalized.')
+
+        # 2. Rejected incident
+        inc_rejected = Incident.objects.create(
+            category='Safety',
+            description='Already rejected',
+            location_text='Building C',
+            status='Rejected',
+            reported_by=self.student,
+            first_rejected_by=self.admin_a,
+            second_rejected_by=self.admin_b,
+        )
+        for act in ['approve', 'request_more_info', 'reject']:
+            res = self.client.post(
+                self._review_url(inc_rejected.id),
+                {'action': act, 'reason': 'Action on rejected report'},
+                format='json',
+            )
+            self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(res.data['detail'], 'This report is already finalized.')
+
+    def test_approve_after_first_rejection_clears_fields_and_sets_resolved(self):
+        """Approve after a first rejection clears first_rejected_by and rejection_reason and sets 'Resolved'."""
+        self.incident.status = 'Pending Rejection'
+        self.incident.first_rejected_by = self.admin_a
+        self.incident.rejection_reason = 'Initially questioned'
+        self.incident.save()
+
+        self.client.force_authenticate(user=self.admin_b)
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'approve', 'reason': 'Verified valid on second inspection'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['status'], 'Resolved')
+        self.assertEqual(res.data['rejection_count'], 0)
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Resolved')
+        self.assertIsNone(self.incident.first_rejected_by)
+        self.assertIsNone(self.incident.rejection_reason)
+
+    def test_request_more_info_after_first_rejection_clears_fields_and_sets_under_review(self):
+        """request_more_info after a first rejection clears first_rejected_by and rejection_reason and sets 'Under Review'."""
+        self.incident.status = 'Pending Rejection'
+        self.incident.first_rejected_by = self.admin_a
+        self.incident.rejection_reason = 'Initially questioned'
+        self.incident.save()
+
+        self.client.force_authenticate(user=self.admin_b)
+        res = self.client.post(
+            self._review_url(self.incident.id),
+            {'action': 'request_more_info', 'reason': 'Need more evidence before deciding'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['status'], 'Under Review')
+        self.assertEqual(res.data['rejection_count'], 0)
+
+        self.incident.refresh_from_db()
+        self.assertEqual(self.incident.status, 'Under Review')
+        self.assertIsNone(self.incident.first_rejected_by)
+        self.assertIsNone(self.incident.rejection_reason)
+
+    def test_unknown_incident_id_returns_404(self):
+        """Unknown incident id -> 404."""
+        self.client.force_authenticate(user=self.admin_a)
+        res = self.client.post(
+            self._review_url(999999),
+            {'action': 'approve'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(res.data['detail'], 'Incident not found.')
+
+    def test_sequence_of_actions_verify_chain_all_clear(self):
+        """After a sequence of actions, python manage.py verify_chain (call_command) still prints 'all clear'."""
+        inc2 = Incident.objects.create(
+            category='Noise',
+            description='Noise in dorms',
+            location_text='Dorm 3',
+            status='Pending',
+            reported_by=self.student,
+        )
+        inc3 = Incident.objects.create(
+            category='Maintenance',
+            description='Water leak',
+            location_text='Basement',
+            status='Pending',
+            reported_by=self.student,
+        )
+
+        self.client.force_authenticate(user=self.admin_a)
+        self.client.post(self._review_url(self.incident.id), {'action': 'approve'}, format='json')
+        self.client.post(self._review_url(inc2.id), {'action': 'reject', 'reason': 'Not university property'}, format='json')
+
+        self.client.force_authenticate(user=self.admin_b)
+        self.client.post(self._review_url(inc2.id), {'action': 'reject', 'reason': 'Confirmed non-campus area'}, format='json')
+        self.client.post(self._review_url(inc3.id), {'action': 'request_more_info', 'reason': 'Specify exact room number'}, format='json')
+
+        out = io.StringIO()
+        call_command('verify_chain', stdout=out)
+        output = out.getvalue()
+        self.assertIn('all clear', output)
+        self.assertIn('4 records', output)
+
+    @unittest.skipUnless(connection.vendor == 'postgresql', "PostgreSQL required for select_for_update lock verification")
+    def test_select_for_update_lock_used(self):
+        """Lock test: use CaptureQueriesContext and assert a query containing 'FOR UPDATE' ran during a review call."""
+        self.client.force_authenticate(user=self.admin_a)
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.post(
+                self._review_url(self.incident.id),
+                {'action': 'approve', 'reason': 'Locked and approved'},
+                format='json',
+            )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        for_update_queries = [
+            q['sql'] for q in ctx.captured_queries if 'FOR UPDATE' in q['sql'].upper()
+        ]
+        self.assertTrue(len(for_update_queries) > 0, "Expected at least one query containing 'FOR UPDATE'.")
