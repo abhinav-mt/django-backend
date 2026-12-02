@@ -49,6 +49,7 @@ class AdminIncidentSerializer(serializers.ModelSerializer):
             'second_rejected_by',
             'second_rejected_by_username',
             'created_at',
+            'updated_at',
             'reported_by',
             'reporter_username',
         ]
