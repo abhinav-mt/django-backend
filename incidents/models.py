@@ -33,11 +33,27 @@ class Incident(models.Model):
         related_name='second_rejected_incidents'
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
     reported_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name='reported_incidents'
     )
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            update_fields = list(update_fields)
+            if 'updated_at' not in update_fields:
+                update_fields.append('updated_at')
+            kwargs['update_fields'] = update_fields
+        elif len(args) >= 4 and args[3] is not None:
+            args = list(args)
+            update_fields = list(args[3])
+            if 'updated_at' not in update_fields:
+                update_fields.append('updated_at')
+            args[3] = update_fields
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"Incident #{self.id} - {self.category} ({self.status})"
