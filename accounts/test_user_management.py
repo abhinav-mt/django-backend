@@ -142,6 +142,27 @@ class UserManagementEndpointTestCase(TestCase):
         self.assertEqual(anon_post.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertFalse(User.objects.filter(username='blocked_user').exists())
 
+    def test_invalid_token_gets_401_on_existing_endpoints(self):
+        client = self._client_with_token(None)
+        client.credentials(HTTP_AUTHORIZATION='Token ' + 'f' * 64)
+
+        get_res = client.get(self.users_url)
+        post_res = client.post(
+            self.users_url,
+            {
+                'username': 'blocked_invalid_token_user',
+                'password': 'StrongBlockedPass99!',
+                'role': 'student',
+            },
+            format='json',
+        )
+        logout_res = client.post(reverse('logout'))
+
+        self.assertEqual(get_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(post_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(logout_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(User.objects.filter(username='blocked_invalid_token_user').exists())
+
     def test_management_and_invalid_roles_rejected_with_400(self):
         client = self._client_with_token(self.mgmt_token)
         initial_count = User.objects.count()
